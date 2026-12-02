@@ -1,0 +1,237 @@
+"""Reproduce the 2026 Q3 portfolio outputs from the original ASCII ZIP."""
+import argparse
+import csv
+import hashlib
+import io
+import json
+import math
+import sqlite3
+from pathlib import Path
+from zipfile import ZipFile
+
+ROOT = Path(__file__).resolve().parent
+RESULTS = ROOT / "results"
+
+
+def records(archive, table, columns):
+    with archive.open(f"ASCII/{table}26Q3.txt") as stream:
+        lines = io.TextIOWrapper(stream, encoding="latin-1")
+        header = next(lines).rstrip("\r\n").split("$")
+        indices = [header.index(col) for col in columns]
+        for number, line in enumerate(lines, 2):
+            fields = line.rstrip("\r\n").split("$")
+            if len(fields) != len(header):
+                raise ValueError(f"{table} line {number}: unexpected field count")
+            yield tuple(fields[i].strip() for i in indices)
+
+
+def load(db, archive):
+    db.executescript("""
+        CREATE TABLE demo(pid INTEGER PRIMARY KEY, caseid INTEGER, version INTEGER, received TEXT, sex TEXT);
+        CREATE TABLE deleted(caseid INTEGER PRIMARY KEY);
+        CREATE TABLE drug(pid INTEGER, ingredient TEXT);
+        CREATE TABLE reac(pid INTEGER, term TEXT);
+    """)
+    demographic = records(archive, "DEMO", ["primaryid","caseid","caseversion","fda_dt","sex"])
+    db.executemany("INSERT INTO demo VALUES (?,?,?,?,?)",
+                   ((int(pid), int(case), int(v), dt, sex) for pid,case,v,dt,sex in demographic))
+    with archive.open("Deleted/DELETE26Q3.txt") as lines:
+        db.executemany("INSERT OR IGNORE INTO deleted VALUES (?)", ((int(s),) for s in lines if s.strip()))
+    drugs = records(archive, "DRUG", ["primaryid","role_cod","prod_ai"])
+    db.executemany("INSERT INTO drug VALUES (?,?)",
+                   ((int(pid), name.upper()) for pid, role, name in drugs if role == "PS" and name))
+    reactions = records(archive, "REAC", ["primaryid","pt"])
+    db.executemany("INSERT INTO reac VALUES (?,?)", ((int(pid), pt) for pid, pt in reactions if pt))
+    db.executescript("CREATE INDEX drug_pid ON drug(pid); CREATE INDEX reac_pid ON reac(pid);")
+
+
+def run(path):
+    RESULTS.mkdir(exist_ok=True)
+    db = sqlite3.connect("")  # Temporary on-disk database, removed on close.
+    db.create_function("sqrt", 1, lambda x: math.sqrt(x) if x is not None else None)
+    db.create_function("exp", 1, lambda x: math.exp(x) if x is not None else None)
+    with ZipFile(path) as archive:
+        load(db, archive)
+    for script in sorted((ROOT / "sql").glob("*.sql")):
+        db.executescript(script.read_text())
+    queries = {
+        "demo_rows": "SELECT COUNT(*) FROM demo",
+        "distinct_cases": "SELECT COUNT(DISTINCT caseid) FROM demo",
+        "after_deletions": "SELECT COUNT(*) FROM latest",
+        "eligible_cases": "SELECT COUNT(*) FROM cohort",
+        "target_cases": "SELECT COUNT(DISTINCT pid) FROM event"
+    }
+    audit = {k: db.execute(q).fetchone()[0] for k,q in queries.items()}
+    audit["events"] = dict(db.execute("SELECT t.term, COUNT(e.pid) FROM terms t LEFT JOIN event e USING(term) GROUP BY t.term"))
+    for name, grouping in [("receipt_month", "substr(received,1,6)"), ("reported_sex", "sex")]:
+        summary = db.execute(f"""
+            SELECT COALESCE(NULLIF({grouping},''),'Unknown') AS category, COUNT(*) AS eligible,
+                   SUM(EXISTS(SELECT 1 FROM event e WHERE e.pid=c.pid)) AS any_target
+            FROM cohort c JOIN demo USING(pid) GROUP BY category ORDER BY category
+        """).fetchall()
+        assert sum(r[1] for r in summary) == audit["eligible_cases"]
+        assert sum(r[2] for r in summary) == audit["target_cases"]
+        with (RESULTS / f"{name}.csv").open("w", newline="") as out:
+            writer = csv.writer(out)
+            writer.writerow([name, "eligible_cases", "target_cases"])
+            writer.writerows(summary)
+    with path.open("rb") as stream:
+        audit["source_sha256"] = hashlib.sha256(stream.read()).hexdigest()
+    rows = db.execute("SELECT * FROM signals ORDER BY term, a DESC, ingredient")
+    fields = [c[0] for c in rows.description]
+    signals = [dict(zip(fields, r)) for r in rows]
+    assert len(signals) == 60 and len({(r["ingredient"],r["term"]) for r in signals}) == 60
+    for r in signals:
+        cells = [r[k] for k in "abcd"]
+        assert min(cells) >= 0 and sum(cells) == audit["eligible_cases"]
+        assert r["a"] + r["c"] == audit["events"][r["term"]]
+        if r["ror"] is not None:
+            assert 0 < r["lower95"] < r["ror"] < r["upper95"]
+    with (RESULTS / "reporting_odds.csv").open("w", newline="") as out:
+        writer = csv.DictWriter(out, fields)
+        writer.writeheader()
+        writer.writerows(signals)
+    (RESULTS / "cohort.json").write_text(json.dumps(audit, indent=2) + "\n")
+    from dashboard import render
+    render(audit, signals)
+    db.close()
+    print(json.dumps(audit, indent=2))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path)
+    run(parser.parse_args().archive)
+
+"""Build the offline dashboard from the same aggregates as the CSV."""
+import json
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+
+
+def render(audit, signals):
+    data = json.dumps({"audit": audit, "signals": signals}).replace("<", "\\u003c")
+    html = (ROOT / "dashboard.template.html").read_text()
+    (ROOT / "index.html").write_text(html.replace("__DATA__", data))
+
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FAERS · Haematology reporting patterns</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f5f0;color:#182b32;font:16px/1.5 system-ui,sans-serif}main{max-width:1000px;margin:auto;padding:40px 24px}header{border-top:5px solid #166856;padding-top:18px}h1{font:500 clamp(32px,5vw,55px)/1.05 Georgia,serif;margin:12px 0}h2{font:500 27px Georgia,serif;margin:28px 0 8px}p{max-width:760px}small,footer{color:#48595a}section.metrics{display:flex;gap:12px;flex-wrap:wrap;margin:24px 0}.metric{background:#e5eee7;padding:14px 20px;flex:1;min-width:160px}.metric b{display:block;font:34px Georgia,serif}.filters{display:flex;flex-wrap:wrap;gap:20px;margin:18px 0}select{font:inherit;padding:5px;color:inherit}label{display:grid;gap:3px}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{text-align:right;border-bottom:1px solid #d5dad3;padding:8px}th:first-child,td:first-child{text-align:left}th{background:#e5eee7}td:first-child{max-width:300px;overflow-wrap:anywhere}.scroll{overflow:auto}.bar{height:5px;background:#30826a;margin:5px 0 0 auto;min-width:0}footer{margin-top:24px}details{margin-top:18px}
+</style><main><header><small>SEJAL VERMA &nbsp; / &nbsp; FDA FAERS &nbsp; / &nbsp; JUL–SEP 2026</small><h1>Haematology reporting patterns</h1><p>Which frequently reported primary-suspect ingredients appear disproportionately often alongside three blood disorders?</p></header>
+<section class="metrics" id="metrics"></section><h2>Explore ingredient–reaction pairs</h2><p>Case counts show volume. Reporting odds ratios (RORs) compare the odds of the selected term in cases naming an ingredient with the odds in all other eligible cases.</p>
+<div class="filters"><label>Reaction<select id="term"></select></label><label>Sort by<select id="sort"><option value="a">Case count</option><option value="ror">Reporting odds ratio</option></select></label></div>
+<div class="scroll"><table><thead><tr><th>Primary-suspect ingredient</th><th>Cases</th><th>ROR</th><th>95% CI</th><th>Review flag</th></tr></thead><tbody id="rows"></tbody></table></div>
+<details open><summary>How to read the table</summary><p>Each reaction uses the same 20 ingredient labels, selected by total eligible case volume. Bars compare case counts within the selected reaction. A dash means fewer than five co-reports or a zero comparison cell. A review flag requires at least ten co-reports and a lower confidence bound above one.</p></details>
+<footer>Spontaneous reports have no treated-population denominator. Reporting patterns can reflect underlying illness, other treatments and reporting practices. They cannot establish incidence or causation.</footer></main>
+<script type="application/json" id="dataset">__DATA__</script>
+<script>
+const {audit,signals}=JSON.parse(document.querySelector('#dataset').textContent);
+const term=document.querySelector('#term'), sort=document.querySelector('#sort'), rows=document.querySelector('#rows');
+const format=n=>n.toLocaleString('en-US');
+for(const [label,value] of [['Eligible cases',audit.eligible_cases],['Cases with any target term',audit.target_cases],['Pairs meeting review criteria',signals.filter(r=>r.review_flag).length]]){
+ const card=document.createElement('div');card.className='metric';const b=document.createElement('b');b.textContent=format(value);card.append(b,label);document.querySelector('#metrics').append(card);
+}
+for(const t of Object.keys(audit.events))term.add(new Option(t,t));term.value='Neutropenia';
+function draw(){
+ const selection=signals.filter(r=>r.term===term.value).sort((a,b)=>(b[sort.value]??-1)-(a[sort.value]??-1)||a.ingredient.localeCompare(b.ingredient));
+ const max=Math.max(...selection.map(r=>r.a));rows.replaceChildren();
+ for(const r of selection){
+ const tr=rows.insertRow();for(const v of [r.ingredient,format(r.a),r.ror?.toFixed(2)??'—',r.ror===null?'—':r.lower95.toFixed(2)+'–'+r.upper95.toFixed(2),r.review_flag?'Yes':'—'])tr.insertCell().textContent=v;
+ const bar=document.createElement('div');bar.className='bar';bar.style.width=(100*r.a/max)+'%';tr.cells[1].append(bar);
+ }}
+term.onchange=sort.onchange=draw;draw();
+</script></html>
+
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FAERS · Haematology reporting patterns</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f5f0;color:#182b32;font:16px/1.5 system-ui,sans-serif}main{max-width:1000px;margin:auto;padding:40px 24px}header{border-top:5px solid #166856;padding-top:18px}h1{font:500 clamp(32px,5vw,55px)/1.05 Georgia,serif;margin:12px 0}h2{font:500 27px Georgia,serif;margin:28px 0 8px}p{max-width:760px}small,footer{color:#48595a}section.metrics{display:flex;gap:12px;flex-wrap:wrap;margin:24px 0}.metric{background:#e5eee7;padding:14px 20px;flex:1;min-width:160px}.metric b{display:block;font:34px Georgia,serif}.filters{display:flex;flex-wrap:wrap;gap:20px;margin:18px 0}select{font:inherit;padding:5px;color:inherit}label{display:grid;gap:3px}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{text-align:right;border-bottom:1px solid #d5dad3;padding:8px}th:first-child,td:first-child{text-align:left}th{background:#e5eee7}td:first-child{max-width:300px;overflow-wrap:anywhere}.scroll{overflow:auto}.bar{height:5px;background:#30826a;margin:5px 0 0 auto;min-width:0}footer{margin-top:24px}details{margin-top:18px}
+</style><main><header><small>SEJAL VERMA &nbsp; / &nbsp; FDA FAERS &nbsp; / &nbsp; JUL–SEP 2026</small><h1>Haematology reporting patterns</h1><p>Which frequently reported primary-suspect ingredients appear disproportionately often alongside three blood disorders?</p></header>
+<section class="metrics" id="metrics"></section><h2>Explore ingredient–reaction pairs</h2><p>Case counts show volume. Reporting odds ratios (RORs) compare the odds of the selected term in cases naming an ingredient with the odds in all other eligible cases.</p>
+<div class="filters"><label>Reaction<select id="term"></select></label><label>Sort by<select id="sort"><option value="a">Case count</option><option value="ror">Reporting odds ratio</option></select></label></div>
+<div class="scroll"><table><thead><tr><th>Primary-suspect ingredient</th><th>Cases</th><th>ROR</th><th>95% CI</th><th>Review flag</th></tr></thead><tbody id="rows"></tbody></table></div>
+<details open><summary>How to read the table</summary><p>Each reaction uses the same 20 ingredient labels, selected by total eligible case volume. Bars compare case counts within the selected reaction. A dash means fewer than five co-reports or a zero comparison cell. A review flag requires at least ten co-reports and a lower confidence bound above one.</p></details>
+<footer>Spontaneous reports have no treated-population denominator. Reporting patterns can reflect underlying illness, other treatments and reporting practices. They cannot establish incidence or causation.</footer></main>
+<script type="application/json" id="dataset">{"audit": {"demo_rows": 421404, "distinct_cases": 421403, "after_deletions": 421401, "eligible_cases": 421330, "target_cases": 7383, "events": {"Anaemia": 3464, "Neutropenia": 3036, "Thrombocytopenia": 2401}, "source_sha256": "8e08c7280389f3b18497646f267c0d1c74127cc19e0e2922be4808ef700b9d33"}, "signals": [{"ingredient": "LENALIDOMIDE", "term": "Anaemia", "a": 75, "b": 5881, "c": 3389, "d": 411985, "ror": 1.5503148934641513, "lower95": 1.231463040659011, "upper95": 1.951724241444189, "review_flag": 1}, {"ingredient": "PEMBROLIZUMAB", "term": "Anaemia", "a": 51, "b": 2629, "c": 3413, "d": 415237, "ror": 2.360148591679031, "lower95": 1.7852888866066827, "upper95": 3.120112053905204, "review_flag": 1}, {"ingredient": "UPADACITINIB", "term": "Anaemia", "a": 45, "b": 4323, "c": 3419, "d": 413543, "ror": 1.2590670293918196, "lower95": 0.9368353618638047, "upper95": 1.6921327364796908, "review_flag": 0}, {"ingredient": "DUPILUMAB", "term": "Anaemia", "a": 43, "b": 44990, "c": 3421, "d": 372876, "ror": 0.10417507440511481, "lower95": 0.07710314284854863, "upper95": 0.14075231860040174, "review_flag": 0}, {"ingredient": "RISANKIZUMAB-RZAA", "term": "Anaemia", "a": 33, "b": 5641, "c": 3431, "d": 412225, "ror": 0.7028642411796342, "lower95": 0.4983632910335184, "upper95": 0.9912811605857159, "review_flag": 0}, {"ingredient": "SEMAGLUTIDE", "term": "Anaemia", "a": 15, "b": 10191, "c": 3449, "d": 407675, "ror": 0.17397840418775526, "lower95": 0.10472954846005399, "upper95": 0.2890157130321531, "review_flag": 0}, {"ingredient": "TIRZEPATIDE", "term": "Anaemia", "a": 15, "b": 19261, "c": 3449, "d": 398605, "ror": 0.09000403409910367, "lower95": 0.05418907403459868, "upper95": 0.1494900272505202, "review_flag": 0}, {"ingredient": "ADALIMUMAB", "term": "Anaemia", "a": 14, "b": 3086, "c": 3450, "d": 414780, "ror": 0.5454197075150047, "lower95": 0.3222954021214275, "upper95": 0.9230124146594998, "review_flag": 0}, {"ingredient": "GUSELKUMAB", "term": "Anaemia", "a": 12, "b": 2967, "c": 3452, "d": 414899, "ror": 0.4861108344747026, "lower95": 0.27547629851349553, "upper95": 0.857800633552927, "review_flag": 0}, {"ingredient": "CORTICOTROPIN", "term": "Anaemia", "a": 10, "b": 2958, "c": 3454, "d": 414908, "ror": 0.406098425633057, "lower95": 0.2180751710128469, "upper95": 0.7562343321144626, "review_flag": 0}, {"ingredient": "OMALIZUMAB", "term": "Anaemia", "a": 9, "b": 2343, "c": 3455, "d": 415523, "ror": 0.46197368396671307, "lower95": 0.2398623417430935, "upper95": 0.8897590306458418, "review_flag": 0}, {"ingredient": "EVOLOCUMAB", "term": "Anaemia", "a": 8, "b": 3454, "c": 3456, "d": 414412, "ror": 0.277732205279976, "lower95": 0.13866810504248925, "upper95": 0.5562575317953885, "review_flag": 0}, {"ingredient": "CERTOLIZUMAB PEGOL", "term": "Anaemia", "a": 5, "b": 2681, "c": 3459, "d": 415185, "ror": 0.22385370308486077, "lower95": 0.0930371734373101, "upper95": 0.53860708073392, "review_flag": 0}, {"ingredient": "ETONOGESTREL", "term": "Anaemia", "a": 5, "b": 10153, "c": 3459, "d": 407713, "ror": 0.0580469780841133, "lower95": 0.02413974594513983, "upper95": 0.13958107398292305, "review_flag": 0}, {"ingredient": "PIMAVANSERIN TARTRATE", "term": "Anaemia", "a": 5, "b": 2794, "c": 3459, "d": 415072, "ror": 0.21474174515538708, "lower95": 0.08925304367131329, "upper95": 0.5166660453866702, "review_flag": 0}, {"ingredient": "BIMEKIZUMAB-BKZX", "term": "Anaemia", "a": 2, "b": 5849, "c": 3462, "d": 412017, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "NEMOLIZUMAB-ILTO", "term": "Anaemia", "a": 1, "b": 3117, "c": 3463, "d": 414749, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "ORFORGLIPRON CALCIUM", "term": "Anaemia", "a": 1, "b": 2389, "c": 3463, "d": 415477, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "INSULIN GLARGINE", "term": "Anaemia", "a": 0, "b": 3474, "c": 3464, "d": 414392, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "SOMATROPIN", "term": "Anaemia", "a": 0, "b": 3379, "c": 3464, "d": 414487, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "LENALIDOMIDE", "term": "Neutropenia", "a": 173, "b": 5783, "c": 2863, "d": 412511, "ror": 4.310296013179898, "lower95": 3.6890721791101933, "upper95": 5.036131259897362, "review_flag": 1}, {"ingredient": "PEMBROLIZUMAB", "term": "Neutropenia", "a": 62, "b": 2618, "c": 2974, "d": 415676, "ror": 3.3100612746168347, "lower95": 2.5665087115324305, "upper95": 4.269031152119499, "review_flag": 1}, {"ingredient": "DUPILUMAB", "term": "Neutropenia", "a": 7, "b": 45026, "c": 3029, "d": 373268, "ror": 0.01915826426071246, "lower95": 0.009124871754433397, "upper95": 0.040224027182076634, "review_flag": 0}, {"ingredient": "UPADACITINIB", "term": "Neutropenia", "a": 5, "b": 4363, "c": 3031, "d": 413931, "ror": 0.15650449216299778, "lower95": 0.06506042151560325, "upper95": 0.37647552070229967, "review_flag": 0}, {"ingredient": "TIRZEPATIDE", "term": "Neutropenia", "a": 4, "b": 19272, "c": 3032, "d": 399022, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "ADALIMUMAB", "term": "Neutropenia", "a": 1, "b": 3099, "c": 3035, "d": 415195, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "BIMEKIZUMAB-BKZX", "term": "Neutropenia", "a": 0, "b": 5851, "c": 3036, "d": 412443, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "CERTOLIZUMAB PEGOL", "term": "Neutropenia", "a": 0, "b": 2686, "c": 3036, "d": 415608, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "CORTICOTROPIN", "term": "Neutropenia", "a": 0, "b": 2968, "c": 3036, "d": 415326, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "ETONOGESTREL", "term": "Neutropenia", "a": 0, "b": 10158, "c": 3036, "d": 408136, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "EVOLOCUMAB", "term": "Neutropenia", "a": 0, "b": 3462, "c": 3036, "d": 414832, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "GUSELKUMAB", "term": "Neutropenia", "a": 0, "b": 2979, "c": 3036, "d": 415315, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "INSULIN GLARGINE", "term": "Neutropenia", "a": 0, "b": 3474, "c": 3036, "d": 414820, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "NEMOLIZUMAB-ILTO", "term": "Neutropenia", "a": 0, "b": 3118, "c": 3036, "d": 415176, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "OMALIZUMAB", "term": "Neutropenia", "a": 0, "b": 2352, "c": 3036, "d": 415942, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "ORFORGLIPRON CALCIUM", "term": "Neutropenia", "a": 0, "b": 2390, "c": 3036, "d": 415904, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "PIMAVANSERIN TARTRATE", "term": "Neutropenia", "a": 0, "b": 2799, "c": 3036, "d": 415495, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "RISANKIZUMAB-RZAA", "term": "Neutropenia", "a": 0, "b": 5674, "c": 3036, "d": 412620, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "SEMAGLUTIDE", "term": "Neutropenia", "a": 0, "b": 10206, "c": 3036, "d": 408088, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "SOMATROPIN", "term": "Neutropenia", "a": 0, "b": 3379, "c": 3036, "d": 414915, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "LENALIDOMIDE", "term": "Thrombocytopenia", "a": 66, "b": 5890, "c": 2335, "d": 413039, "ror": 1.9821331113235876, "lower95": 1.5498839804810125, "upper95": 2.534932756570586, "review_flag": 1}, {"ingredient": "PEMBROLIZUMAB", "term": "Thrombocytopenia", "a": 43, "b": 2637, "c": 2358, "d": 416292, "ror": 2.8788072651762304, "lower95": 2.124093730347351, "upper95": 3.901678702604238, "review_flag": 1}, {"ingredient": "TIRZEPATIDE", "term": "Thrombocytopenia", "a": 12, "b": 19264, "c": 2389, "d": 399665, "ror": 0.10421128330429195, "lower95": 0.05908716197661358, "upper95": 0.18379612769734535, "review_flag": 0}, {"ingredient": "DUPILUMAB", "term": "Thrombocytopenia", "a": 11, "b": 45022, "c": 2390, "d": 373907, "ror": 0.03822377679048216, "lower95": 0.021137663024100323, "upper95": 0.06912103341144021, "review_flag": 0}, {"ingredient": "CERTOLIZUMAB PEGOL", "term": "Thrombocytopenia", "a": 4, "b": 2682, "c": 2397, "d": 416247, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "EVOLOCUMAB", "term": "Thrombocytopenia", "a": 3, "b": 3459, "c": 2398, "d": 415470, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "GUSELKUMAB", "term": "Thrombocytopenia", "a": 3, "b": 2976, "c": 2398, "d": 415953, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "RISANKIZUMAB-RZAA", "term": "Thrombocytopenia", "a": 3, "b": 5671, "c": 2398, "d": 413258, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "ADALIMUMAB", "term": "Thrombocytopenia", "a": 2, "b": 3098, "c": 2399, "d": 415831, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "UPADACITINIB", "term": "Thrombocytopenia", "a": 2, "b": 4366, "c": 2399, "d": 414563, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "SEMAGLUTIDE", "term": "Thrombocytopenia", "a": 1, "b": 10205, "c": 2400, "d": 408724, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "BIMEKIZUMAB-BKZX", "term": "Thrombocytopenia", "a": 0, "b": 5851, "c": 2401, "d": 413078, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "CORTICOTROPIN", "term": "Thrombocytopenia", "a": 0, "b": 2968, "c": 2401, "d": 415961, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "ETONOGESTREL", "term": "Thrombocytopenia", "a": 0, "b": 10158, "c": 2401, "d": 408771, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "INSULIN GLARGINE", "term": "Thrombocytopenia", "a": 0, "b": 3474, "c": 2401, "d": 415455, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "NEMOLIZUMAB-ILTO", "term": "Thrombocytopenia", "a": 0, "b": 3118, "c": 2401, "d": 415811, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "OMALIZUMAB", "term": "Thrombocytopenia", "a": 0, "b": 2352, "c": 2401, "d": 416577, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "ORFORGLIPRON CALCIUM", "term": "Thrombocytopenia", "a": 0, "b": 2390, "c": 2401, "d": 416539, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "PIMAVANSERIN TARTRATE", "term": "Thrombocytopenia", "a": 0, "b": 2799, "c": 2401, "d": 416130, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}, {"ingredient": "SOMATROPIN", "term": "Thrombocytopenia", "a": 0, "b": 3379, "c": 2401, "d": 415550, "ror": null, "lower95": null, "upper95": null, "review_flag": 0}]}</script>
+<script>
+const {audit,signals}=JSON.parse(document.querySelector('#dataset').textContent);
+const term=document.querySelector('#term'), sort=document.querySelector('#sort'), rows=document.querySelector('#rows');
+const format=n=>n.toLocaleString('en-US');
+for(const [label,value] of [['Eligible cases',audit.eligible_cases],['Cases with any target term',audit.target_cases],['Pairs meeting review criteria',signals.filter(r=>r.review_flag).length]]){
+ const card=document.createElement('div');card.className='metric';const b=document.createElement('b');b.textContent=format(value);card.append(b,label);document.querySelector('#metrics').append(card);
+}
+for(const t of Object.keys(audit.events))term.add(new Option(t,t));term.value='Neutropenia';
+function draw(){
+ const selection=signals.filter(r=>r.term===term.value).sort((a,b)=>(b[sort.value]??-1)-(a[sort.value]??-1)||a.ingredient.localeCompare(b.ingredient));
+ const max=Math.max(...selection.map(r=>r.a));rows.replaceChildren();
+ for(const r of selection){
+ const tr=rows.insertRow();for(const v of [r.ingredient,format(r.a),r.ror?.toFixed(2)??'—',r.ror===null?'—':r.lower95.toFixed(2)+'–'+r.upper95.toFixed(2),r.review_flag?'Yes':'—'])tr.insertCell().textContent=v;
+ const bar=document.createElement('div');bar.className='bar';bar.style.width=(100*r.a/max)+'%';tr.cells[1].append(bar);
+ }}
+term.onchange=sort.onchange=draw;draw();
+</script></html>
+
+# Haematological adverse-event reporting in FDA FAERS
+
+**Sejal Verma · Data analytics portfolio · 2026 Q3**  
+Python · SQL (SQLite) · Interactive HTML dashboard
+
+Across 421,330 eligible cases in the quarterly extract, 7,383 (1.75%) mentioned anaemia, neutropenia or thrombocytopenia. The analysis asks which frequently reported primary-suspect ingredients warrant a closer look for each reaction.
+
+**[Open the dashboard file](index.html)** · **[Explore the results CSV](results/reporting_odds.csv)** · **[Learn the analysis](docs/walkthrough.md)**
+
+Download the repository and open `index.html` in a browser to use the filters. GitHub's file viewer shows the HTML source. The dashboard works offline.
+
+## Findings
+
+| Exact reported term | Distinct eligible cases | Largest estimated ROR among the 20 selected ingredient labels | Co-reports | ROR (95% CI) |
+|---|---:|---|---:|---:|
+| Anaemia | 3,464 | Pembrolizumab | 51 | 2.36 (1.79–3.12) |
+| Neutropenia | 3,036 | Lenalidomide | 173 | 4.31 (3.69–5.04) |
+| Thrombocytopenia | 2,401 | Pembrolizumab | 43 | 2.88 (2.12–3.90) |
+
+A case can include several reactions. The three term counts therefore sum to more than 7,383. Six of 60 pairs met the exploratory review rule. Only 23 pairs had enough data for a displayed estimate. The CSV preserves all 60, including sparse pairs.
+
+**Volume and disproportionality answer different questions.** Lenalidomide had more anaemia co-reports than pembrolizumab (75 vs 51), while pembrolizumab had the higher ROR (2.36 vs 1.55). The difference reflects how often anaemia appears relative to each ingredient's total case volume and its comparator.
+
+## Reproduce the results
+
+Use Python 3.9+ with SQLite window-function support (SQLite 3.25+). Python's standard library supplies every dependency. Download the original 2026 Q3 **ASCII ZIP** from the [FDA quarterly release index](https://fis.fda.gov/extensions/FPD-QDE-FAERS/FPD-QDE-FAERS.html). Run these commands from the unzipped project folder on macOS, with the original FDA archive in Downloads.
+
+```bash
+python3 analyze.py ~/Downloads/faers_ascii_2026q3.zip
+open index.html
+```
+
+The script verifies the input field counts, reads the four required files from the ZIP and recreates the dashboard and results. The source archive fingerprint is in [cohort.json](results/cohort.json). Only aggregates are included in this repository.
+
+## Cohort and methods
+
+| Step | Retained |
+|---|---:|
+| DEMO report versions | 421,404 |
+| Highest case version per case ID, breaking ties by highest primary ID | 421,403 |
+| After removing case IDs on the quarter's deletion list | 421,401 |
+| With a nonblank primary-suspect active-ingredient label and at least one nonblank reaction term | 421,330 |
+
+1. [Cohort SQL](sql/01_cohort.sql) links drugs and reactions to the retained report version. It reduces each ingredient and each target term to distinct report IDs before counting pairs.
+2. Select the 20 primary-suspect ingredient labels appearing in the most eligible cases, resolving ties alphabetically. Trim and uppercase the FDA active-ingredient field. Combination strings stay intact. Distinct spellings, salt forms and synonyms can remain separate.
+3. [Reporting-odds SQL](sql/02_reporting_odds.sql) compares each selected label against **all other eligible cases**, including cases outside the top 20. A case may name multiple primary suspects. For each comparison, it contributes to exactly one cell.
+4. Calculate crude RORs with log-Wald 95% intervals where all four cells are positive and at least five cases contain the pair. Flag pairs with at least ten co-reports and a lower bound above one. The review rule is descriptive and intervals are unadjusted for multiple comparisons.
+
+[Receipt-month counts](results/receipt_month.csv) use the FDA receipt date. Seven eligible records have receipt dates preceding July and are retained because the source defines membership in the quarterly extract. [Reported sex](results/reported_sex.csv) includes a separate unknown category for 76,026 cases.
+
+## Interpretation
+
+FAERS captures suspected events reported to FDA. Underlying disease, co-medication, publicity and differential reporting can affect these comparisons. Primary-suspect status reflects the reporter's attribution. The database lacks a denominator of treated patients, so these results cannot quantify incidence, compare clinical safety or establish causality. Exact-term selection excludes related terms such as febrile neutropenia. Within-quarter deduplication cannot resolve distinct case IDs describing the same patient or later revisions. These findings can prioritise further review only. [FDA interpretation guidance](https://www.fda.gov/media/116522/download)
+
+## Project files
+
+| File | Purpose |
+|---|---|
+| `analyze.py` | Read the ZIP, run both SQL stages, check invariants and export results |
+| `sql/` | Cohort definition and case-level reporting odds |
+| `results/` | Aggregate outputs, quality counts and source fingerprint |
+| `index.html` | Interactive offline dashboard |
+| `dashboard.py`, `dashboard.template.html` | Rebuild the dashboard |
+| `docs/walkthrough.md` | Guided exercises and a worked result |
