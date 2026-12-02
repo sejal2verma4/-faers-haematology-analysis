@@ -49,8 +49,3 @@ In a spare copy of the project, change the review cutoff from ten co-reports to 
 
 Connect to `results/reporting_odds.csv` as a text file. Drag ingredient to Rows and a to Columns. Filter term to exactly one reaction. Sort by descending a and show mark labels. Put ror, lower95 and upper95 on Tooltip as attributes. Compare the first two bars with the browser dashboard. Keep each estimate at the ingredient–term level when changing the view. Summing ratios across reactions has no statistical interpretation.
 
-## Interview practice
-
-- Why choose the 20 labels by overall volume? It fixes the shortlist independently of the three target outcomes, while leaving rare ingredients outside scope.
-- What is the denominator? For each label, all eligible cases split into those naming it as a primary suspect and those without it as a primary suspect.
-- What would you investigate next? For the lenalidomide example, explore confounding by indication and co-treatment. Repeat across quarters using cross-quarter case-version handling before interpreting persistence.
