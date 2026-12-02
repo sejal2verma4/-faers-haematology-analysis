@@ -3,6 +3,9 @@
 **Sejal Verma · Data analytics portfolio · 2026 Q3**  
 Python · SQL (SQLite) · Interactive HTML dashboard
 
+Try it here ->
+https://sejal2verma4.github.io/-faers-haematology-analysis/
+
 Across 421,330 eligible cases in the quarterly extract, 7,383 (1.75%) mentioned anaemia, neutropenia or thrombocytopenia. The analysis asks which frequently reported primary-suspect ingredients warrant a closer look for each reaction.
 
 **[Open the dashboard file](index.html)** · **[Explore the results CSV](results/reporting_odds.csv)** · **[Learn the analysis](docs/walkthrough.md)**
