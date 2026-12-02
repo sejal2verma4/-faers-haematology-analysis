@@ -1,0 +1,13 @@
+{
+  "demo_rows": 421404,
+  "distinct_cases": 421403,
+  "after_deletions": 421401,
+  "eligible_cases": 421330,
+  "target_cases": 7383,
+  "events": {
+    "Anaemia": 3464,
+    "Neutropenia": 3036,
+    "Thrombocytopenia": 2401
+  },
+  "source_sha256": "8e08c7280389f3b18497646f267c0d1c74127cc19e0e2922be4808ef700b9d33"
+}
