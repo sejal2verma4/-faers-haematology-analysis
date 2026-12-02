@@ -20,6 +20,8 @@ Download the repository and open `index.html` in a browser to use the filters. G
 | Neutropenia | 3,036 | Lenalidomide | 173 | 4.31 (3.69–5.04) |
 | Thrombocytopenia | 2,401 | Pembrolizumab | 43 | 2.88 (2.12–3.90) |
 
+We counted three exact MedDRA Preferred Terms. Related terms such as febrile neutropenia were outside scope, and underlying disease or co-treatment may contribute to the observed reporting patterns.
+
 A case can include several reactions. The three term counts therefore sum to more than 7,383. Six of 60 pairs met the exploratory review rule. Only 23 pairs had enough data for a displayed estimate. The CSV preserves all 60, including sparse pairs.
 
 **Volume and disproportionality answer different questions.** Lenalidomide had more anaemia co-reports than pembrolizumab (75 vs 51), while pembrolizumab had the higher ROR (2.36 vs 1.55). The difference reflects how often anaemia appears relative to each ingredient's total case volume and its comparator.
@@ -53,7 +55,7 @@ The script verifies the input field counts, reads the four required files from t
 
 ## Interpretation
 
-FAERS captures suspected events reported to FDA. Underlying disease, co-medication, publicity and differential reporting can affect these comparisons. Primary-suspect status reflects the reporter's attribution. The database lacks a denominator of treated patients, so these results cannot quantify incidence, compare clinical safety or establish causality. Exact-term selection excludes related terms such as febrile neutropenia. Within-quarter deduplication cannot resolve distinct case IDs describing the same patient or later revisions. These findings can prioritise further review only. [FDA interpretation guidance](https://www.fda.gov/media/116522/download)
+FAERS captures suspected events reported to FDA. Underlying disease, co-medication, publicity and differential reporting can affect these comparisons. Primary-suspect status reflects the reporter's attribution. The database lacks a denominator of treated patients, so these results cannot quantify incidence, compare clinical safety or establish causality. Within-quarter deduplication cannot resolve distinct case IDs describing the same patient or later revisions. These findings can prioritise further review only. [FDA interpretation guidance](https://www.fda.gov/media/116522/download)
 
 ## Project files
 
